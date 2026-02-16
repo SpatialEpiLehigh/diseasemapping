@@ -1,0 +1,2 @@
+# diseasemapping
+Disease Mapping Methods
