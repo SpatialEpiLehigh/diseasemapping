@@ -1,0 +1,939 @@
+---
+title: "Disease Mapping Methods: A Comprehensive Guide"
+subtitle: "Crude Rates, SMR, Global Bayesian, and Local Bayesian Approaches"
+author: "Eric Delmelle"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    code-fold: show
+    code-tools: true
+    theme: cosmo
+    embed-resources: true
+    number-sections: true
+execute:
+  warning: false
+  message: false
+---
+
+# Introduction
+
+Disease mapping is a critical component of spatial epidemiology, allowing us to visualize and understand geographic patterns of disease occurrence. This document presents four fundamental approaches to disease mapping, each addressing different challenges in displaying disease rates across geographic areas.
+
+**The fundamental challenge**: How do we reliably estimate disease risk in areas with small populations, where random variation can produce misleading rate estimates?
+
+**Four solutions explored**:
+
+1. **Crude (Raw) Rates**: Direct calculation without adjustment
+2. **Standardized Mortality Ratios (SMR)**: Comparison to expected rates
+3. **Global Empirical Bayes**: Smoothing toward overall study area mean
+4. **Local Empirical Bayes**: Smoothing toward local neighborhood mean
+
+Each method represents a different trade-off between **accuracy** (reflecting true local risk) and **stability** (avoiding misleading estimates from small numbers).
+
+---
+
+# Setup and Data Preparation
+
+## Required Packages
+
+```{r setup}
+# Set CRAN mirror
+options(repos = c(CRAN = "https://cloud.r-project.org/"))
+
+# Package installation function
+install_if_needed <- function(packages) {
+  for(pkg in packages) {
+    if (!require(pkg, character.only = TRUE, quietly = TRUE)) {
+      install.packages(pkg)
+      library(pkg, character.only = TRUE)
+    }
+  }
+}
+
+# Load required packages
+required_packages <- c(
+  "sf",           # Modern spatial data handling
+  "spdep",        # Spatial dependence and Bayesian methods
+  "terra",        # Raster and vector data
+  "tmap",         # Thematic mapping
+  "RColorBrewer", # Color palettes
+  "classInt",     # Class intervals for mapping
+  "dplyr",        # Data manipulation
+  "ggplot2",      # Advanced plotting
+  "knitr"         # Document formatting
+)
+
+install_if_needed(required_packages)
+```
+
+## Load Example Dataset
+
+We'll use the North Carolina Sudden Infant Death Syndrome (SIDS) dataset, a classic example in spatial epidemiology. This dataset is built into the `sf` package and contains SIDS deaths by county in North Carolina for 1974-1978 and 1979-1984.
+
+```{r load_data}
+# Load the NC SIDS dataset - comes with sf package
+nc_sids <- st_read(system.file("shape/nc.shp", package = "sf"), quiet = TRUE)
+
+# For this example, we'll use the 1974-1978 period
+# Prepare the data
+auckland_sf <- nc_sids %>%
+  mutate(
+    pop = as.numeric(BIR74),         # Births 1974-1978 (population at risk)
+    count = as.numeric(SID74),       # SIDS deaths 1974-1978
+    person_years = pop               # Using births as denominator
+  ) %>%
+  filter(!is.na(pop) & !is.na(count) & pop > 0) # Remove any missing data
+
+# Basic summary
+cat("Number of counties:", nrow(auckland_sf), "\n")
+cat("Total births (1974-1978):", sum(auckland_sf$pop), "\n")
+cat("Total SIDS deaths:", sum(auckland_sf$count), "\n")
+cat("Overall crude rate per 1000 births:", 
+    round(sum(auckland_sf$count) / sum(auckland_sf$person_years) * 1000, 2), "\n")
+```
+
+## Visualize Population Distribution
+
+Before examining disease rates, it's essential to understand the population distribution. Small population areas are particularly prone to unstable rate estimates.
+
+```{r map_population}
+#| fig-width: 8
+#| fig-height: 6
+
+# Create population map with graduated symbols
+tm_shape(auckland_sf) +
+  tm_polygons(col = "grey90", border.col = "grey70") +
+  tm_shape(auckland_sf) +
+  tm_symbols(
+    size = "pop",
+    col = "#d7301f",
+    alpha = 0.6,
+    scale = 1.5,
+    title.size = "Births\n1974-1978",
+    legend.size.is.portrait = TRUE
+  ) +
+  tm_layout(
+    main.title = "Population at Risk: Births by County (1974-1978)",
+    main.title.size = 1.1,
+    legend.outside = TRUE,
+    legend.outside.position = "right",
+    frame = FALSE
+  ) +
+  tm_scale_bar(position = c("left", "bottom"))
+```
+
+**Key observation**: Notice the variation in birth counts (population at risk) across counties. Counties with fewer births will show greater instability in crude rate estimates, motivating the need for smoothing methods.
+
+---
+
+# Method 1: Crude (Raw) Rates
+
+## Theoretical Foundation
+
+The **crude rate** is the most straightforward approach to disease mapping. It is calculated as:
+
+$$r_i = \frac{O_i}{P_i}$$
+
+Where:
+
+- $r_i$ = crude rate in area $i$
+- $O_i$ = observed count of cases in area $i$
+- $P_i$ = population at risk in area $i$
+
+For our data with multiple years of observation, we use **person-years** in the denominator:
+
+$$r_i = \frac{O_i}{P_i \times \text{years}} \times 1000$$
+
+This gives us the rate per 1,000 persons per year.
+
+## Implementation
+
+```{r crude_rates}
+# Calculate crude rates
+auckland_sf <- auckland_sf %>%
+  mutate(crude_rate = (count / person_years) * 1000)
+
+# Summary statistics
+cat("Crude Rate Statistics (per 1,000 births):\n")
+cat("Mean:", round(mean(auckland_sf$crude_rate), 3), "\n")
+cat("Median:", round(median(auckland_sf$crude_rate), 3), "\n")
+cat("Min:", round(min(auckland_sf$crude_rate), 3), "\n")
+cat("Max:", round(max(auckland_sf$crude_rate), 3), "\n")
+cat("SD:", round(sd(auckland_sf$crude_rate), 3), "\n")
+```
+
+## Visualization
+
+```{r map_crude_rates}
+#| fig-width: 8
+#| fig-height: 6
+
+# Map crude rates with fixed breaks for comparison across methods
+breaks_fixed <- c(0, 1, 2, 3, 4, 5, Inf)
+
+tm_shape(auckland_sf) +
+  tm_fill("crude_rate", 
+          style = "fixed",
+          breaks = breaks_fixed,
+          palette = "YlOrRd",
+          title = "Deaths per\n1,000 births") +
+  tm_borders(col = "grey30", lwd = 0.5) +
+  tm_layout(
+    main.title = "Crude SIDS Mortality Rates (1974-1978)",
+    main.title.size = 1.1,
+    legend.outside = TRUE,
+    legend.outside.position = "right",
+    frame = FALSE
+  )
+```
+
+## Distribution Analysis
+
+```{r crude_histogram}
+#| fig-width: 8
+#| fig-height: 4
+
+# Histogram of crude rates
+ggplot(auckland_sf, aes(x = crude_rate)) +
+  geom_histogram(bins = 20, fill = "steelblue", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = mean(auckland_sf$crude_rate), 
+             color = "red", linetype = "dashed", linewidth = 1) +
+  labs(
+    title = "Distribution of Crude SIDS Mortality Rates",
+    subtitle = "Red line = mean rate",
+    x = "Crude Rate (per 1,000 births)",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+## Relationship Between Population and Rate Variability
+
+A critical issue with crude rates is their instability in small populations:
+
+```{r crude_variability}
+#| fig-width: 8
+#| fig-height: 5
+
+# Plot rate vs. population
+ggplot(auckland_sf, aes(x = pop, y = crude_rate)) +
+  geom_point(alpha = 0.6, size = 3, color = "steelblue") +
+  geom_smooth(method = "loess", se = TRUE, color = "red") +
+  geom_hline(yintercept = mean(auckland_sf$crude_rate), 
+             linetype = "dashed", color = "darkgreen") +
+  labs(
+    title = "Crude Rate Variability by Birth Count",
+    subtitle = "Note: Greater variability in counties with fewer births",
+    x = "Number of Births (1974-1978)",
+    y = "Crude Rate (per 1,000 births)"
+  ) +
+  theme_minimal()
+```
+
+## Strengths and Weaknesses
+
+::: {.callout-note icon=false}
+## ✓ Strengths
+
+- **Simple and intuitive**: Easy to calculate and explain
+- **No assumptions**: Requires no statistical model
+- **Preserves local variation**: Shows all observed differences between areas
+- **Transparent**: Direct reflection of observed data
+:::
+
+::: {.callout-warning icon=false}
+## ✗ Weaknesses
+
+- **Unstable in small populations**: Extreme rates often reflect random variation rather than true risk
+- **Misleading visual patterns**: Maps may show "hot spots" that are statistical artifacts
+- **Poor for rare diseases**: Even a single case in a small area produces an extreme rate
+- **No uncertainty quantification**: No indication of estimate reliability
+- **Difficult to interpret**: Hard to distinguish signal from noise
+
+**The fundamental problem**: A small area with 1 death out of 50 children shows the same rate (20 per 1,000) as a large area with 20 deaths out of 1,000 children, but these estimates have vastly different reliability.
+:::
+
+---
+
+# Method 2: Standardized Mortality Ratio (SMR)
+
+## Theoretical Foundation
+
+The **Standardized Mortality Ratio (SMR)** addresses crude rate instability by comparing observed deaths to **expected deaths** based on the overall study area rate. It answers the question: "How many deaths occurred compared to what we would expect if this area had the same risk as the entire region?"
+
+### Step 1: Calculate Reference Rate
+
+The reference (or standard) rate for the entire study area:
+
+$$\hat{\pi} = \frac{\sum_{i \in I} O_i}{\sum_{i \in I} P_i}$$
+
+### Step 2: Calculate Expected Counts
+
+For each area $i$, calculate the expected number of deaths if it had the reference rate:
+
+$$E_i = \hat{\pi} \times P_i$$
+
+### Step 3: Calculate SMR
+
+$$\text{SMR}_i = \frac{O_i}{E_i}$$
+
+**Interpretation**:
+
+- SMR = 1.0: Observed deaths = expected deaths (same as overall rate)
+- SMR > 1.0: More deaths than expected (higher risk)
+- SMR < 1.0: Fewer deaths than expected (lower risk)
+- SMR = 1.5: 50% more deaths than expected
+
+## Implementation
+
+```{r smr_calculation}
+# Use probmap function from spdep
+# This calculates crude rate, expected count, relative risk (SMR), and p-values
+smr_results <- probmap(
+  n = auckland_sf$count,
+  x = auckland_sf$person_years
+)
+
+# Add results to our spatial data
+auckland_sf <- auckland_sf %>%
+  mutate(
+    expected = smr_results$expCount,
+    smr = smr_results$relRisk,
+    pvalue = smr_results$pmap
+  )
+
+# Summary statistics
+cat("SMR Statistics:\n")
+cat("Mean SMR:", round(mean(auckland_sf$smr), 3), "\n")
+cat("Median SMR:", round(median(auckland_sf$smr), 3), "\n")
+cat("Min SMR:", round(min(auckland_sf$smr), 3), "\n")
+cat("Max SMR:", round(max(auckland_sf$smr), 3), "\n")
+cat("SD:", round(sd(auckland_sf$smr), 3), "\n")
+cat("\nAreas with SMR > 1.2 (20% excess risk):", 
+    sum(auckland_sf$smr > 1.2), "\n")
+cat("Areas with SMR < 0.8 (20% deficit):", 
+    sum(auckland_sf$smr < 0.8), "\n")
+```
+
+## Visualization
+
+```{r map_smr}
+#| fig-width: 8
+#| fig-height: 6
+
+# Map SMR
+# Note: SMR = 1.0 means same as overall rate
+# SMR > 1.0 means higher than expected
+# SMR < 1.0 means lower than expected
+
+tm_shape(auckland_sf) +
+  tm_fill("smr", 
+          style = "quantile",
+          n = 6,
+          palette = "-RdBu",  # Diverging palette, reversed so red = high SMR
+          title = "SMR\n(1.0 = expected)") +
+  tm_borders(col = "grey30", lwd = 0.5) +
+  tm_layout(
+    main.title = "Standardized Mortality Ratios (SMR) for SIDS",
+    main.title.size = 1.1,
+    legend.outside = TRUE,
+    legend.outside.position = "right",
+    frame = FALSE
+  )
+```
+
+## Statistical Significance: Poisson Probability Map
+
+An important companion to the SMR is the **probability map**, which shows the probability of observing a count as extreme as (or more extreme than) the observed count, assuming a Poisson distribution with mean equal to the expected count.
+
+**Interpretation of p-values**:
+
+- p < 0.05 or p > 0.95: Statistically significant deviation from expected
+- 0.05 ≤ p ≤ 0.95: Not significantly different from expected
+
+```{r map_pvalue}
+#| fig-width: 8
+#| fig-height: 6
+
+# Map p-values from Poisson test
+tm_shape(auckland_sf) +
+  tm_fill("pvalue", 
+          style = "fixed",
+          breaks = c(0, 0.05, 0.1, 0.2, 0.8, 0.9, 0.95, 1),
+          palette = "RdYlGn",
+          title = "P-value") +
+  tm_borders(col = "grey30", lwd = 0.5) +
+  tm_layout(
+    main.title = "Poisson Probability Map\nProbability of observing count as extreme as observed",
+    main.title.size = 0.9,
+    legend.outside = TRUE,
+    legend.outside.position = "right",
+    frame = FALSE
+  )
+```
+
+## SMR vs. Crude Rate Comparison
+
+```{r smr_vs_crude}
+#| fig-width: 10
+#| fig-height: 5
+
+# Create comparison data
+comparison <- auckland_sf %>%
+  st_drop_geometry() %>%
+  select(pop, crude_rate, smr) %>%
+  mutate(
+    smr_rate = smr * mean(crude_rate),  # Convert SMR back to rate scale
+    id = row_number()
+  )
+
+# Plot comparison
+ggplot(comparison, aes(x = pop)) +
+  geom_point(aes(y = crude_rate, color = "Crude Rate"), alpha = 0.6, size = 2) +
+  geom_point(aes(y = smr_rate, color = "SMR (as rate)"), alpha = 0.6, size = 2) +
+  geom_hline(yintercept = mean(comparison$crude_rate), 
+             linetype = "dashed", color = "darkgreen") +
+  scale_color_manual(values = c("Crude Rate" = "steelblue", 
+                                 "SMR (as rate)" = "coral")) +
+  labs(
+    title = "Crude Rate vs. SMR by Birth Count",
+    subtitle = "SMR shows relative risk compared to overall rate",
+    x = "Number of Births (1974-1978)",
+    y = "Rate (per 1,000 births)",
+    color = "Method"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## Strengths and Weaknesses
+
+::: {.callout-note icon=false}
+##  Strengths
+
+- **Relative interpretation**: Easy to understand as "times the expected rate"
+- **Accounts for population structure**: Expected counts adjust for different population sizes
+- **Statistical testing**: Poisson p-values indicate statistical significance
+- **Standardization**: Allows fair comparison across areas with different populations
+- **Widely used**: Standard method in public health surveillance
+:::
+
+::: {.callout-warning icon=false}
+##  Weaknesses
+
+- **Still unstable in small populations**: SMR can be extreme when expected count is small
+- **Ratio problems**: Infinite or undefined when expected count is zero
+- **No spatial smoothing**: Doesn't borrow information from neighboring areas
+- **Multiple testing**: Many significance tests increase false positive rate
+- **Interpretation challenges**: Ratio scale (e.g., SMR = 0.5 vs. 2.0) not symmetric
+- **Depends on reference population**: Different reference populations give different SMRs
+
+**Key limitation**: While SMR is better than crude rates, it still suffers from instability in small populations because it's based only on local data.
+:::
+
+---
+
+# Method 3: Global Empirical Bayes
+
+## Theoretical Foundation
+
+**Empirical Bayes (EB)** methods address the small-number problem by "shrinking" unstable estimates toward a more reliable reference value. The Global EB approach shrinks all rates toward the **overall study area mean**.
+
+### The Bayesian Framework
+
+The key insight: Combine two sources of information:
+
+1. **Prior information** (γ): What we know from the entire study area
+2. **Likelihood** (observed data): What we observe locally
+
+The Bayesian estimate is a weighted average:
+
+$$\hat{\theta}_i = w_i \cdot r_i + (1 - w_i) \cdot \gamma$$
+
+Where:
+
+- $\hat{\theta}_i$ = Bayesian smoothed rate for area $i$
+- $r_i$ = crude rate in area $i$ (likelihood)
+- $\gamma$ = overall mean rate (prior)
+- $w_i$ = weight determining balance between prior and likelihood
+
+### The Weighting Function
+
+The critical insight is how much weight to give local data:
+
+$$w_i = \frac{\phi}{\phi + \frac{\gamma}{P_i}}$$
+
+Where:
+
+- $\phi$ = variance parameter (estimated from data)
+- $\gamma$ = mean parameter (overall rate)
+- $P_i$ = population in area $i$
+
+**Interpretation of weights**:
+
+- **Large population** ($P_i$ large): $w_i \approx 1$ → use local data (crude rate)
+- **Small population** ($P_i$ small): $w_i \approx 0$ → use prior (overall mean)
+- This creates **automatic adaptive smoothing** based on data reliability
+
+### Estimating the Prior Parameters
+
+The "empirical" in Empirical Bayes means we estimate the prior parameters from the data itself, assuming rates follow a **Gamma distribution**:
+
+- Shape parameter: $\alpha$
+- Scale parameter: $v$
+- Mean: $\gamma = \frac{v}{\alpha}$
+- Variance: $\phi = \frac{v}{\alpha^2}$
+
+These are estimated using the **method of moments** from the observed rate distribution.
+
+## Implementation
+
+```{r global_bayes}
+# Calculate Global Empirical Bayes estimates
+# Uses the EBest() function from spdep
+eb_global <- EBest(
+  n = auckland_sf$count,
+  x = auckland_sf$person_years,
+  family = "poisson"  # Assumes counts follow Poisson distribution
+)
+
+# Extract estimated prior parameters
+eb_params <- attr(eb_global, "parameters")
+cat("Global Empirical Bayes Prior Parameters:\n")
+
+# The parameters structure varies by family (poisson vs binomial)
+# For poisson family, it returns a and m
+if (!is.null(eb_params$a) && !is.null(eb_params$m)) {
+  cat("a (shape parameter):", round(eb_params$a, 4), "\n")
+  cat("m (mean parameter):", round(eb_params$m, 6), "\n")
+  cat("Mean rate (gamma):", round(eb_params$m * 1000, 4), 
+      "per 1,000 births\n")
+} else if (!is.null(eb_params$alpha) && !is.null(eb_params$beta)) {
+  cat("Alpha (shape):", round(eb_params$alpha, 4), "\n")
+  cat("Beta (rate):", round(eb_params$beta, 4), "\n")
+  cat("Mean rate (gamma):", round(eb_params$beta / eb_params$alpha * 1000, 4), 
+      "per 1,000 births\n")
+}
+
+# Add results to spatial data
+# EBest can return either a list with $estmm or a vector
+# Check structure and extract accordingly
+if (is.list(eb_global)) {
+  eb_rates <- eb_global$estmm
+} else {
+  eb_rates <- as.numeric(eb_global)
+}
+
+auckland_sf <- auckland_sf %>%
+  mutate(
+    eb_global = eb_rates,
+    eb_global_rate = eb_rates * 1000
+  )
+
+# Summary statistics
+cat("\nGlobal EB Rate Statistics (per 1,000 births):\n")
+cat("Mean:", round(mean(auckland_sf$eb_global_rate), 3), "\n")
+cat("Median:", round(median(auckland_sf$eb_global_rate), 3), "\n")
+cat("Min:", round(min(auckland_sf$eb_global_rate), 3), "\n")
+cat("Max:", round(max(auckland_sf$eb_global_rate), 3), "\n")
+cat("SD:", round(sd(auckland_sf$eb_global_rate), 3), "\n")
+```
+
+## Visualization
+
+```{r map_global_bayes}
+#| fig-width: 8
+#| fig-height: 6
+
+# Map Global Bayes estimates using same breaks as crude rates
+tm_shape(auckland_sf) +
+  tm_fill("eb_global_rate", 
+          style = "fixed",
+          breaks = breaks_fixed,
+          palette = "YlOrRd",
+          title = "Deaths per\n1,000 births") +
+  tm_borders(col = "grey30", lwd = 0.5) +
+  tm_layout(
+    main.title = "Global Empirical Bayes Smoothed SIDS Rates",
+    main.title.size = 1.1,
+    legend.outside = TRUE,
+    legend.outside.position = "right",
+    frame = FALSE
+  )
+```
+
+## Examining the Shrinkage Effect
+
+A key feature of Bayesian smoothing is **shrinkage** - extreme rates are pulled toward the mean. Let's visualize this:
+
+```{r shrinkage_analysis}
+#| fig-width: 10
+#| fig-height: 5
+
+# Calculate shrinkage weights
+gamma_global <- mean(auckland_sf$crude_rate)
+phi_global <- var(auckland_sf$crude_rate)
+auckland_sf <- auckland_sf %>%
+  mutate(
+    weight = phi_global / (phi_global + (gamma_global / pop)),
+    shrinkage = abs(crude_rate - eb_global_rate)
+  )
+
+# Plot 1: Shrinkage by population
+p1 <- ggplot(auckland_sf, aes(x = pop, y = weight)) +
+  geom_point(alpha = 0.6, size = 3, color = "steelblue") +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "red") +
+  labs(
+    title = "Weight Given to Local Data by Birth Count",
+    subtitle = "Higher weight = more reliance on crude rate; Lower weight = more shrinkage to mean",
+    x = "Number of Births (1974-1978)",
+    y = "Weight (w)"
+  ) +
+  theme_minimal()
+
+# Plot 2: Crude vs. Bayes rates
+p2 <- ggplot(auckland_sf, aes(x = crude_rate, y = eb_global_rate)) +
+  geom_point(aes(size = pop, color = pop), alpha = 0.6) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  geom_hline(yintercept = mean(auckland_sf$eb_global_rate), 
+             linetype = "dotted", color = "darkgreen") +
+  geom_vline(xintercept = mean(auckland_sf$crude_rate), 
+             linetype = "dotted", color = "darkgreen") +
+  scale_color_viridis_c() +
+  labs(
+    title = "Crude Rate vs. Global Bayes Rate",
+    subtitle = "Points below diagonal = shrinkage toward mean",
+    x = "Crude Rate (per 1,000 births)",
+    y = "Global Bayes Rate (per 1,000 births)",
+    size = "Births",
+    color = "Births"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# Display plots
+print(p1)
+print(p2)
+```
+
+## Compare Variance Reduction
+
+```{r variance_reduction}
+# Calculate variance reduction
+var_crude <- var(auckland_sf$crude_rate)
+var_eb <- var(auckland_sf$eb_global_rate)
+var_reduction <- (var_crude - var_eb) / var_crude * 100
+
+cat("Variance Comparison:\n")
+cat("Crude Rate Variance:", round(var_crude, 4), "\n")
+cat("Global EB Variance:", round(var_eb, 4), "\n")
+cat("Variance Reduction:", round(var_reduction, 1), "%\n")
+
+# Distribution comparison
+df_comparison <- data.frame(
+  Rate = c(auckland_sf$crude_rate, auckland_sf$eb_global_rate),
+  Method = rep(c("Crude", "Global EB"), each = nrow(auckland_sf))
+)
+
+ggplot(df_comparison, aes(x = Rate, fill = Method)) +
+  geom_density(alpha = 0.6) +
+  geom_vline(data = data.frame(
+    Method = c("Crude", "Global EB"),
+    mean = c(mean(auckland_sf$crude_rate), mean(auckland_sf$eb_global_rate))
+  ), aes(xintercept = mean, color = Method), linetype = "dashed", linewidth = 1) +
+  scale_fill_manual(values = c("Crude" = "steelblue", "Global EB" = "coral")) +
+  scale_color_manual(values = c("Crude" = "steelblue", "Global EB" = "coral")) +
+  labs(
+    title = "Distribution Comparison: Crude vs. Global Empirical Bayes",
+    subtitle = "Note the reduced variance in Global EB estimates",
+    x = "Rate (per 1,000 births)",
+    y = "Density"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## Strengths and Weaknesses
+
+::: {.callout-note icon=false}
+##  Strengths
+
+- **Automatic smoothing**: Adapts to data reliability (population size)
+- **Variance reduction**: Reduces noise from small-number instability
+- **Preserves large-area patterns**: Areas with large populations retain crude rates
+- **Statistically principled**: Based on formal Bayesian framework
+- **Easy to implement**: Available in standard packages (spdep)
+- **Better for rare diseases**: Handles small counts more reliably than SMR
+:::
+
+::: {.callout-warning icon=false}
+##  Weaknesses
+
+- **Over-smoothing**: May obscure real local variation, especially in small areas
+- **Global prior assumption**: Assumes all areas share the same underlying rate distribution
+- **Ignores spatial structure**: Doesn't account for spatial autocorrelation
+- **May miss local clusters**: Local disease clusters get smoothed toward global mean
+- **Interpretation**: Smoothed estimates don't have simple interpretation like SMR
+- **Edge effects**: Areas with genuinely different risks get "pulled" toward inappropriate mean
+
+**Key limitation**: By borrowing from the entire study area, Global EB may smooth away real local disease clusters or systematically bias estimates in spatially structured epidemics.
+:::
+
+---
+
+# Method 4: Local Empirical Bayes
+
+## Theoretical Foundation
+
+**Local Empirical Bayes (Local EB)** extends the Global EB approach by recognizing that disease rates often show **spatial autocorrelation** - areas near each other tend to have similar risks. Instead of borrowing from the entire study area, Local EB borrows only from **neighboring areas**.
+
+### Key Conceptual Difference from Global EB
+
+- **Global EB**: $\hat{\theta}_i = w_i \cdot r_i + (1 - w_i) \cdot \gamma_{\text{global}}$
+- **Local EB**: $\hat{\theta}_i = w_i \cdot r_i + (1 - w_i) \cdot \gamma_i^{\text{local}}$
+
+The crucial difference: $\gamma_i^{\text{local}}$ is the mean rate of area $i$'s neighbors, not the global mean.
+
+### Spatial Weight Matrix
+
+Local EB requires defining **who is a neighbor**. Common approaches:
+
+1. **Queen contiguity**: Areas sharing any boundary or vertex
+2. **Rook contiguity**: Areas sharing a boundary
+3. **K-nearest neighbors**: Closest K areas by distance
+
+### The Local Weighting Formula
+
+For each area $i$:
+
+$$w_i = \frac{\phi_i}{\phi_i + \frac{\gamma_i}{P_i}}$$
+
+Where:
+
+- $\phi_i$ = local variance parameter (estimated from neighbors)
+- $\gamma_i$ = local mean parameter (mean rate of neighbors)
+- $P_i$ = population in area $i$
+
+**Key insight**: Each area has its own prior parameters estimated from its neighborhood, allowing the method to adapt to local spatial patterns.
+
+## Implementation
+
+### Step 1: Define Spatial Neighborhoods
+
+```{r spatial_neighbors}
+# Convert to sp object for spdep compatibility
+auckland_sp <- as(auckland_sf, "Spatial")
+
+# Create several neighborhood structures for comparison
+# 1. Queen contiguity
+nb_queen <- poly2nb(auckland_sp, queen = TRUE)
+
+# 2. K-nearest neighbors (k=5, 10, 25)
+coords <- st_coordinates(st_centroid(auckland_sf))
+nb_k5 <- knn2nb(knearneigh(coords, k = 5))
+nb_k10 <- knn2nb(knearneigh(coords, k = 10))
+nb_k25 <- knn2nb(knearneigh(coords, k = 25))
+
+# Summary of neighborhood structures
+cat("Neighborhood Structure Comparison:\n")
+cat("Queen Contiguity:\n")
+cat("  Average neighbors:", round(mean(card(nb_queen)), 1), "\n")
+cat("  Min neighbors:", min(card(nb_queen)), "\n")
+cat("  Max neighbors:", max(card(nb_queen)), "\n\n")
+
+cat("K=5 Nearest Neighbors:\n")
+cat("  Average neighbors:", mean(card(nb_k5)), "\n\n")
+
+cat("K=10 Nearest Neighbors:\n")
+cat("  Average neighbors:", mean(card(nb_k10)), "\n\n")
+
+cat("K=25 Nearest Neighbors:\n")
+cat("  Average neighbors:", mean(card(nb_k25)), "\n")
+```
+
+### Step 2: Visualize Neighborhood Structure
+
+```{r visualize_neighbors}
+#| fig-width: 10
+#| fig-height: 5
+
+# Plot neighborhood connections
+par(mfrow = c(1, 2))
+
+# Queen contiguity
+plot(st_geometry(auckland_sf), border = "lightgrey", main = "Queen Contiguity")
+plot(nb_queen, coords, add = TRUE, col = "red", lwd = 0.5)
+
+# K=10 nearest neighbors
+plot(st_geometry(auckland_sf), border = "lightgrey", main = "K=10 Nearest Neighbors")
+plot(nb_k10, coords, add = TRUE, col = "blue", lwd = 0.5)
+
+par(mfrow = c(1, 1))
+```
+
+### Step 3: Calculate Local Empirical Bayes Estimates
+
+```{r local_bayes}
+# Calculate Local EB using Queen contiguity
+eb_local_queen <- EBlocal(
+  ri = auckland_sf$count,
+  ni = auckland_sf$person_years,
+  nb = nb_queen,
+  zero.policy = TRUE
+)
+
+# Calculate Local EB using K=10 neighbors
+eb_local_k10 <- EBlocal(
+  ri = auckland_sf$count,
+  ni = auckland_sf$person_years,
+  nb = nb_k10,
+  zero.policy = TRUE
+)
+
+# Add results to spatial data
+auckland_sf <- auckland_sf %>%
+  mutate(
+    eb_local_queen = eb_local_queen$est * 1000,
+    eb_local_k10 = eb_local_k10$est * 1000
+  )
+
+# Summary statistics for Queen contiguity
+cat("Local EB (Queen) Rate Statistics (per 1,000 births):\n")
+cat("Mean:", round(mean(auckland_sf$eb_local_queen), 3), "\n")
+cat("Median:", round(median(auckland_sf$eb_local_queen), 3), "\n")
+cat("Min:", round(min(auckland_sf$eb_local_queen), 3), "\n")
+cat("Max:", round(max(auckland_sf$eb_local_queen), 3), "\n")
+cat("SD:", round(sd(auckland_sf$eb_local_queen), 3), "\n")
+```
+
+## Visualization
+
+```{r map_local_bayes}
+#| fig-width: 8
+#| fig-height: 6
+
+# Map Local Bayes estimates (Queen contiguity)
+tm_shape(auckland_sf) +
+  tm_fill("eb_local_queen", 
+          style = "fixed",
+          breaks = breaks_fixed,
+          palette = "YlOrRd",
+          title = "Deaths per\n1,000 births") +
+  tm_borders(col = "grey30", lwd = 0.5) +
+  tm_layout(
+    main.title = "Local Empirical Bayes Smoothed SIDS Rates (Queen Contiguity)",
+    main.title.size = 1.1,
+    legend.outside = TRUE,
+    legend.outside.position = "right",
+    frame = FALSE
+  )
+```
+
+## Examining Local Parameters
+
+A powerful feature of Local EB is that we can examine the **local prior parameters** to understand spatial heterogeneity:
+
+```{r local_parameters}
+#| fig-width: 10
+#| fig-height: 5
+
+# Extract local parameters
+local_params <- attr(eb_local_queen, "parameters")
+
+# Add to data
+auckland_sf <- auckland_sf %>%
+  mutate(
+    local_gamma = local_params$m * 1000,  # Local mean rate
+    local_phi = local_params$a             # Local variance
+  )
+
+# Map local mean rates
+p1 <- tm_shape(auckland_sf) +
+  tm_fill("local_gamma", 
+          style = "quantile",
+          n = 6,
+          palette = "YlOrRd",
+          title = "Local Mean\n(per 1,000/yr)") +
+  tm_borders(col = "grey30", lwd = 0.5) +
+  tm_layout(
+    main.title = "Local Neighborhood Mean Rates",
+    main.title.size = 1.0,
+    legend.outside = TRUE,
+    frame = FALSE
+  )
+
+# Map local variance
+p2 <- tm_shape(auckland_sf) +
+  tm_fill("local_phi", 
+          style = "quantile",
+          n = 6,
+          palette = "YlGnBu",
+          title = "Local\nVariance") +
+  tm_borders(col = "grey30", lwd = 0.5) +
+  tm_layout(
+    main.title = "Local Neighborhood Variance",
+    main.title.size = 1.0,
+    legend.outside = TRUE,
+    frame = FALSE
+  )
+
+print(p1)
+print(p2)
+```
+
+## Sensitivity to Neighborhood Definition
+
+```{r sensitivity_analysis}
+#| fig-width: 12
+#| fig-height: 5
+
+# Create maps comparing different neighborhood definitions
+map_queen <- tm_shape(auckland_sf) +
+  tm_fill("eb_local_queen", 
+          style = "fixed",
+          breaks = breaks_fixed,
+          palette = "YlOrRd",
+          title = "Rate") +
+  tm_borders(col = "grey30", lwd = 0.3) +
+  tm_layout(
+    main.title = "Queen Contiguity",
+    main.title.size = 0.9,
+    legend.show = FALSE,
+    frame = FALSE
+  )
+
+map_k10 <- tm_shape(auckland_sf) +
+  tm_fill("eb_local_k10", 
+          style = "fixed",
+          breaks = breaks_fixed,
+          palette = "YlOrRd",
+          title = "Rate") +
+  tm_borders(col = "grey30", lwd = 0.3) +
+  tm_layout(
+    main.title = "K=10 Neighbors",
+    main.title.size = 0.9,
+    legend.show = FALSE,
+    frame = FALSE
+  )
+
+map_global <- tm_shape(auckland_sf) +
+  tm_fill("eb_global_rate", 
+          style = "fixed",
+          breaks = breaks_fixed,
+          palette = "YlOrRd",
+          title = "Deaths per\n1,000 births") +
+  tm_borders(col = "grey30", lwd = 0.3) +
+  tm_layout(
+    main.title = "Global EB",
+    main.title.size = 0.9,
+    legend.outside = FALSE,  # Keep legend inside
+    legend.position = c("left", "bottom"),
+    frame = FALSE
+  )
+
+tmap_arrange(map_queen, map_k10, map_global, ncol = 3)
+```
+
